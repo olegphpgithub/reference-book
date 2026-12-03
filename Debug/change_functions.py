@@ -6,6 +6,8 @@ import argparse
 from os import listdir
 from pathlib import Path
 from collections import OrderedDict
+import posixpath
+import re
 
 
 class Intent(enum.Enum):
@@ -18,14 +20,14 @@ class Editor:
         self.patterns_organize = dict()
         self.patterns_disorganize = dict()
 
-    def organize(self, file_data):
+    def organize(self, file_data, file_path=None):
         for pattern_key in self.patterns_organize.keys():
             pattern_value = self.patterns_organize[pattern_key]
             regex = re.compile(pattern_key, re.IGNORECASE)
             file_data = regex.sub(pattern_value, file_data)
         return file_data
 
-    def disorganize(self, file_data):
+    def disorganize(self, file_data, file_path=None):
         for pattern_key in self.patterns_disorganize.keys():
             pattern_value = self.patterns_disorganize[pattern_key]
             regex = re.compile(pattern_key, re.IGNORECASE | re.MULTILINE)
@@ -174,7 +176,7 @@ class EliminateCall(Editor):
             args.append(bytes(cur))
         return [a.strip() for a in args]
 
-    def organize(self, file_data):
+    def organize(self, file_data, file_path=None):
         newline = b'\r\n' if b'\r\n' in file_data else b'\n'
         out = bytearray()
         pos = 0
@@ -248,7 +250,7 @@ class CreateProcess(Editor):
         self.comment_beg = br'/*@'
         self.comment_end = br'@*/'
 
-    def organize(self, file_data):
+    def organize(self, file_data, file_path=None):
         for pattern_key in self.patterns_organize.keys():
             pattern_value = self.patterns_organize[pattern_key]
             regex = re.compile(pattern_key, re.IGNORECASE)
@@ -292,7 +294,7 @@ class CreateProcess(Editor):
 
         return file_data
 
-    def disorganize(self, file_data):
+    def disorganize(self, file_data, file_path=None):
         for pattern_key in self.patterns_disorganize.keys():
             regex = re.compile(pattern_key, re.IGNORECASE)
             pos = 0
@@ -374,6 +376,45 @@ class WindowsTargetPlatformVersion(Editor):
                     o.write(output)
 
 
+class WindowsLineEnding(Editor):
+    """Converts line endings to CRLF, but only for files from an allowed list."""
+
+    _LINE_ENDING = re.compile(rb'\r\n|\r|\n')
+
+    ALLOWED_FILES = [
+        r'\templates\folderprocesses.cfg',
+        r'\templates\folders.cfg',
+        r'\templates\genseed.cfg',
+        r'\templates\modules.cfg',
+        r'\templates\processes.cfg',
+        r'\templates\users.cfg'
+    ]
+
+    def __init__(self, case_sensitive: bool = False):
+        self._case_sensitive = case_sensitive
+        self._allowed = tuple(
+            self._normalize_path(path, case_sensitive)
+            for path in self.ALLOWED_FILES
+        )
+
+    @staticmethod
+    def _normalize_path(path: str, case_sensitive: bool = False) -> str:
+        path = path.replace('\\', '/')
+        path = re.sub(r'/+', '/', path)  # normpath keeps a leading '//'
+        path = posixpath.normpath(path)
+        return path if case_sensitive else path.lower()
+
+    def is_allowed(self, abs_path: str) -> bool:
+        path = self._normalize_path(abs_path, self._case_sensitive)
+        return path.endswith(self._allowed)
+
+    def organize(self, file_data: bytes, abs_path: str) -> bytes:
+        if not self.is_allowed(abs_path):
+            return file_data
+
+        return self._LINE_ENDING.sub(b'\r\n', file_data)
+
+
 intent = Intent.organize
 # intent = Intent.disorganize
 
@@ -384,29 +425,30 @@ action_dict.append(AddRemoveList())
 action_dict.append(Miscellaneous())
 # action_dict.append(CreateProcess())
 action_dict.append(EliminateCall())
+action_dict.append(WindowsLineEnding())
 
 
-def substitute_file(file_name):
-    with open(file_name, 'rb') as file:
+def substitute_file(file_path):
+    with open(file_path, 'rb') as file:
         file_data = file.read()
 
     for action in action_dict:
         if intent == Intent.organize:
-            file_data = action.organize(file_data)
+            file_data = action.organize(file_data, file_path)
         elif intent == Intent.disorganize:
-            file_data = action.disorganize(file_data)
+            file_data = action.disorganize(file_data, file_path)
 
-    with open(file_name, 'wb') as file:
+    with open(file_path, 'wb') as file:
         file.write(file_data)
 
-    print(r'%s - %s' % (file_name, r'processed'))
+    print(r'%s - %s' % (file_path, r'processed'))
 
 
 def substitute_recursively(directory_name, extension_list):
     for extension in extension_list:
-        for file_name in glob.glob('%s%s%s' % (directory_name, os.sep, extension)):
-            if os.path.isfile(file_name):
-                substitute_file(file_name)
+        for file_path in glob.glob('%s%s%s' % (directory_name, os.sep, extension)):
+            if os.path.isfile(file_path):
+                substitute_file(file_path)
 
     for file_name in listdir(directory_name):
         if os.path.isdir(os.path.join(directory_name, file_name)):
@@ -418,7 +460,7 @@ if __name__ == '__main__':
     parser.add_argument('--source-directory', required=True)
     args = parser.parse_args()
 
-    extensions = [r'*.cpp', r'*.h', r'*.bat']
+    extensions = [r'*.cpp', r'*.h', r'*.bat', r'*.cfg']
 
     for src_dir in args.source_directory.split(r';'):
 
